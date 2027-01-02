@@ -34,7 +34,7 @@ interface ComponentLibrarySidebarProps {
   onCollapse?: () => void;
 }
 
-export const ComponentLibrarySidebar: React.FC<ComponentLibrarySidebarProps> = ({
+const ComponentLibrarySidebarInner: React.FC<ComponentLibrarySidebarProps> = ({
   onAddComponent,
   onCollapse
 }) => {
@@ -337,3 +337,7 @@ export const ComponentLibrarySidebar: React.FC<ComponentLibrarySidebarProps> = (
     </aside>
   );
 };
+
+// Memoized: the simulation tick re-renders the workspace ~7x/second;
+// the library (44 component tiles) must not re-render with it.
+export const ComponentLibrarySidebar = React.memo(ComponentLibrarySidebarInner);

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Trash2, Copy, ChevronUp, ChevronDown, ArrowLeftRight, AlertTriangle, Play } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import type { CodeBlock, BlockExpr } from '../../types/blockCoding';
@@ -230,29 +230,6 @@ type Target =
 
 const targetKey = (t: Target) => ('root' in t ? t.root : `${t.blockId}:${t.branch}`);
 
-function listForTarget(blocks: CodeBlock[], target: Target): CodeBlock[] | null {
-  if ('root' in target) {
-    const root = blocks.find(b => b.type === (target.root === 'setup' ? 'event_setup' : 'event_loop'));
-    if (!root) return null;
-    if (!root.children) root.children = [];
-    return root.children;
-  }
-  const find = (list: CodeBlock[]): CodeBlock | null => {
-    for (const b of list) {
-      if (b.id === target.blockId) return b;
-      const inChildren = b.children ? find(b.children) : null;
-      if (inChildren) return inChildren;
-      const inElse = b.elseChildren ? find(b.elseChildren) : null;
-      if (inElse) return inElse;
-    }
-    return null;
-  };
-  const owner = find(blocks);
-  if (!owner) return null;
-  if (!owner[target.branch]) owner[target.branch] = [];
-  return owner[target.branch]!;
-}
-
 function collectVariables(blocks: CodeBlock[]): string[] {
   const names = new Set<string>(['distance', 'tempC', 'humidity', 'lightLevel', 'potValue', 'buttonState', 'motion', 'probeTemp']);
   const walk = (list: CodeBlock[]) => list.forEach(b => {
@@ -264,7 +241,49 @@ function collectVariables(blocks: CodeBlock[]): string[] {
   return Array.from(names).sort();
 }
 
-const cloneBlocks = (blocks: CodeBlock[]): CodeBlock[] => JSON.parse(JSON.stringify(blocks));
+// Structural-sharing updates: only the edited block and its ancestors get
+// new identities, so React.memo rows for every other block skip rendering.
+// (Deep-cloning the whole tree per keystroke made every row re-render and
+// froze the desktop app while editing blocks.)
+function mapBlockById(
+  blocks: CodeBlock[],
+  id: string,
+  fn: (block: CodeBlock) => CodeBlock,
+): CodeBlock[] {
+  let changed = false;
+  const next = blocks.map(b => {
+    if (b.id === id) { changed = true; return fn(b); }
+    let copy = b;
+    if (b.children) {
+      const children = mapBlockById(b.children, id, fn);
+      if (children !== b.children) copy = { ...copy, children };
+    }
+    if (b.elseChildren) {
+      const elseChildren = mapBlockById(b.elseChildren, id, fn);
+      if (elseChildren !== b.elseChildren) copy = { ...copy, elseChildren };
+    }
+    if (copy !== b) changed = true;
+    return copy;
+  });
+  return changed ? next : blocks;
+}
+
+function updateListAtTarget(
+  blocks: CodeBlock[],
+  target: Target,
+  fn: (list: CodeBlock[]) => CodeBlock[],
+): CodeBlock[] {
+  if ('root' in target) {
+    const rootType = target.root === 'setup' ? 'event_setup' : 'event_loop';
+    const root = blocks.find(b => b.type === rootType);
+    if (!root) return blocks;
+    return mapBlockById(blocks, root.id, b => ({ ...b, children: fn(b.children || []) }));
+  }
+  return mapBlockById(blocks, target.blockId, b => ({
+    ...b,
+    [target.branch]: fn(b[target.branch] || []),
+  }));
+}
 
 // ---------------------------------------------------------------------------
 // Small field controls
@@ -334,12 +353,12 @@ function defaultExpr(kind: BlockExpr['kind'], prev?: BlockExpr): BlockExpr {
   }
 }
 
-const ExprEditor: React.FC<{
+const ExprEditor = React.memo(function ExprEditor({ expr, variables, simple, onChange }: {
   expr: BlockExpr;
   variables: string[];
   simple?: boolean;
   onChange: (expr: BlockExpr) => void;
-}> = ({ expr, variables, simple, onChange }) => {
+}) {
   const kinds = simple ? EXPR_KINDS.filter(([k]) => !['math', 'compare', 'map', 'constrain'].includes(k)) : EXPR_KINDS;
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
@@ -408,7 +427,7 @@ const ExprEditor: React.FC<{
       )}
     </span>
   );
-};
+});
 
 // ---------------------------------------------------------------------------
 // Main editor
@@ -418,76 +437,220 @@ interface BlockCodeEditorProps {
   onUpdateCode: (newCode: string) => void;
 }
 
-export const BlockCodeEditor: React.FC<BlockCodeEditorProps> = ({ userCode, onUpdateCode }) => {
+const BlockCodeEditorInner: React.FC<BlockCodeEditorProps> = ({ userCode, onUpdateCode }) => {
   const [blocks, setBlocks] = useState<CodeBlock[]>(loadStoredBlocks);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string>(loadStoredGeneratedCode);
   const [activeCategory, setActiveCategory] = useState<PaletteCategory>('input');
   const [target, setTarget] = useState<Target>({ root: 'loop' });
+  const [showGenerated, setShowGenerated] = useState(false);
 
-  const variables = useMemo(() => collectVariables(blocks), [blocks]);
-  const generatedCode = useMemo(() => compileBlocksToCpp(blocks), [blocks]);
+  // Stable variable list: identity only changes when the set of names does,
+  // so memoized block rows are not invalidated by unrelated edits.
+  const variablesKey = useMemo(() => collectVariables(blocks).join('\u0000'), [blocks]);
+  const variables = useMemo(() => variablesKey.split('\u0000'), [variablesKey]);
+  // Generated-code preview compiles lazily, only while it is open.
+  const generatedCode = useMemo(
+    () => (showGenerated ? compileBlocksToCpp(blocks) : ''),
+    [showGenerated, blocks],
+  );
   // Text code that did not come from these blocks (hand edit / template).
   const diverged = userCode.trim() !== '' && userCode !== lastGeneratedCode;
 
-  /** Every real block edit: persist blocks, compile, push to the runtime. */
-  const commit = (next: CodeBlock[]) => {
+  const blocksRef = useRef(blocks);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const onUpdateCodeRef = useRef(onUpdateCode);
+  onUpdateCodeRef.current = onUpdateCode;
+  const pendingRef = useRef<CodeBlock[] | null>(null);
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Compile + persist + push to the runtime. Debounced while editing:
+  // doing this synchronously per keystroke (plus the workspace-wide
+  // re-render and simulation reboot it triggers) froze the desktop app.
+  const flushPending = useCallback(() => {
+    if (flushTimerRef.current) { clearTimeout(flushTimerRef.current); flushTimerRef.current = null; }
+    const next = pendingRef.current;
+    if (!next) return;
+    pendingRef.current = null;
     const code = compileBlocksToCpp(next);
-    setBlocks(next);
     setLastGeneratedCode(code);
     try {
       localStorage.setItem(BLOCKS_STORAGE_KEY, JSON.stringify(next));
       localStorage.setItem(GENERATED_CODE_STORAGE_KEY, code);
     } catch { /* storage unavailable: editing still works for the session */ }
-    onUpdateCode(code);
-  };
+    onUpdateCodeRef.current(code);
+  }, []);
 
-  const mutate = (fn: (draft: CodeBlock[]) => void) => {
-    const draft = cloneBlocks(blocks);
-    fn(draft);
-    commit(draft);
-  };
+  const applyNext = useCallback((next: CodeBlock[], immediate = false) => {
+    blocksRef.current = next;
+    setBlocks(next);
+    pendingRef.current = next;
+    if (immediate) { flushPending(); return; }
+    if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+    flushTimerRef.current = setTimeout(flushPending, 350);
+  }, [flushPending]);
 
-  const addBlock = (item: PaletteItem) => {
-    mutate(draft => {
-      const list = listForTarget(draft, target) || listForTarget(draft, { root: 'loop' });
-      list?.push(item.make());
-    });
-  };
+  // Never lose the last edit when switching to Text mode / unmounting.
+  useEffect(() => flushPending, [flushPending]);
 
-  const updateParams = (blockId: string, patch: Record<string, any>) => {
-    mutate(draft => {
-      const walk = (list: CodeBlock[]): boolean => {
-        for (const b of list) {
-          if (b.id === blockId) { b.params = { ...b.params, ...patch }; return true; }
-          if ((b.children && walk(b.children)) || (b.elseChildren && walk(b.elseChildren))) return true;
-        }
-        return false;
-      };
-      walk(draft);
-    });
-  };
+  const addBlock = useCallback((item: PaletteItem) => {
+    const current = blocksRef.current;
+    const t = targetRef.current;
+    const withTarget = updateListAtTarget(current, t, list => [...list, item.make()]);
+    applyNext(withTarget !== current
+      ? withTarget
+      : updateListAtTarget(current, { root: 'loop' }, list => [...list, item.make()]));
+  }, [applyNext]);
 
-  const listAction = (listTarget: Target, index: number, action: 'up' | 'down' | 'delete' | 'duplicate' | 'swapRoot') => {
-    mutate(draft => {
-      const list = listForTarget(draft, listTarget);
-      if (!list || index < 0 || index >= list.length) return;
-      if (action === 'delete') list.splice(index, 1);
-      else if (action === 'up' && index > 0) [list[index - 1], list[index]] = [list[index], list[index - 1]];
-      else if (action === 'down' && index < list.length - 1) [list[index + 1], list[index]] = [list[index], list[index + 1]];
+  const updateParams = useCallback((blockId: string, patch: Record<string, any>) => {
+    applyNext(mapBlockById(blocksRef.current, blockId, b => ({
+      ...b,
+      params: { ...b.params, ...patch },
+    })));
+  }, [applyNext]);
+
+  const listAction = useCallback((
+    listTarget: Target,
+    index: number,
+    action: 'up' | 'down' | 'delete' | 'duplicate' | 'swapRoot',
+  ) => {
+    const current = blocksRef.current;
+    if (action === 'swapRoot' && 'root' in listTarget) {
+      let moved: CodeBlock | undefined;
+      const without = updateListAtTarget(current, listTarget, list => {
+        moved = list[index];
+        return list.filter((_, i) => i !== index);
+      });
+      if (!moved) return;
+      const block = moved;
+      applyNext(updateListAtTarget(
+        without,
+        { root: listTarget.root === 'setup' ? 'loop' : 'setup' },
+        list => [...list, block],
+      ));
+      return;
+    }
+    applyNext(updateListAtTarget(current, listTarget, list => {
+      if (index < 0 || index >= list.length) return list;
+      const next = [...list];
+      if (action === 'delete') next.splice(index, 1);
+      else if (action === 'up' && index > 0) [next[index - 1], next[index]] = [next[index], next[index - 1]];
+      else if (action === 'down' && index < next.length - 1) [next[index + 1], next[index]] = [next[index], next[index + 1]];
       else if (action === 'duplicate') {
-        const copy = JSON.parse(JSON.stringify(list[index])) as CodeBlock;
+        const copy = JSON.parse(JSON.stringify(next[index])) as CodeBlock;
         const reId = (b: CodeBlock) => { b.id = newId(); b.children?.forEach(reId); b.elseChildren?.forEach(reId); };
         reId(copy);
-        list.splice(index + 1, 0, copy);
-      } else if (action === 'swapRoot' && 'root' in listTarget) {
-        const [moved] = list.splice(index, 1);
-        listForTarget(draft, { root: listTarget.root === 'setup' ? 'loop' : 'setup' })?.push(moved);
+        next.splice(index + 1, 0, copy);
       }
-    });
-  };
+      return next;
+    }));
+  }, [applyNext]);
 
-  // --- parameter editors per block type -----------------------------------
-  const renderParams = (block: CodeBlock): React.ReactNode => {
+  const setupChildren = blocks.find(b => b.type === 'event_setup')?.children || [];
+  const loopChildren = blocks.find(b => b.type === 'event_loop')?.children || [];
+  const activeTargetKey = targetKey(target);
+  const rowCtx: BlockRowContext = { variables, activeTargetKey, updateParams, listAction, setTarget };
+
+  return (
+    <div className="flex-1 overflow-y-auto bg-slate-950 p-3 space-y-3">
+      {diverged && (
+        <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-2.5 text-[11px] text-amber-200 space-y-2">
+          <div className="flex gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+            <span>
+              Your text code is different from these blocks, so it has <b>not</b> been changed.
+              Editing any block — or pressing the button below — will replace the text code with the blocks' code.
+            </span>
+          </div>
+          <button
+            onClick={() => applyNext(blocksRef.current, true)}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold bg-orange-500 hover:bg-orange-400 text-white"
+          >
+            <Play className="w-3 h-3" /> Replace text code with blocks
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-1">
+        {(Object.keys(CATEGORY_META) as PaletteCategory[]).map(cat => (
+          <button
+            key={cat}
+            onClick={() => setActiveCategory(cat)}
+            className={cn(
+              'px-2.5 py-1 rounded-full text-[11px] font-bold text-white transition-all',
+              CATEGORY_META[cat].chip,
+              activeCategory === cat ? 'ring-2 ring-white/70 scale-105' : 'opacity-55 hover:opacity-90',
+            )}
+          >
+            {CATEGORY_META[cat].label}
+          </button>
+        ))}
+      </div>
+
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2 space-y-1">
+        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          Add to: <span className="text-orange-400">
+            {'root' in target ? (target.root === 'setup' ? 'Setup (runs once)' : 'Loop (runs forever)') : 'selected branch'}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {PALETTE[activeCategory].map(item => (
+            <button
+              key={item.label}
+              onClick={() => addBlock(item)}
+              className={cn(
+                'flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold hover:brightness-125 transition-all',
+                CATEGORY_META[activeCategory].block,
+              )}
+            >
+              <Plus className="w-3 h-3" /> {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-3">
+        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-2">
+          <TargetHeader
+            label="Setup — runs once"
+            active={activeTargetKey === 'setup'}
+            onSelect={() => setTarget({ root: 'setup' })}
+          />
+          <div className="mt-1.5">{renderBlockList(setupChildren, { root: 'setup' }, rowCtx)}</div>
+        </section>
+        <section className="rounded-xl border border-orange-500/30 bg-slate-900/50 p-2">
+          <TargetHeader
+            label="Loop — runs forever"
+            active={activeTargetKey === 'loop'}
+            onSelect={() => setTarget({ root: 'loop' })}
+          />
+          <div className="mt-1.5">{renderBlockList(loopChildren, { root: 'loop' }, rowCtx)}</div>
+        </section>
+      </div>
+
+      <details
+        className="rounded-xl border border-slate-800 bg-slate-900/50"
+        onToggle={e => setShowGenerated((e.target as HTMLDetailsElement).open)}
+      >
+        <summary className="px-3 py-2 text-[11px] font-bold text-slate-300 cursor-pointer">
+          Generated Arduino code
+        </summary>
+        <pre className="px-3 pb-3 font-mono text-[10px] leading-4 text-slate-400 overflow-x-auto whitespace-pre">{generatedCode}</pre>
+      </details>
+    </div>
+  );
+};
+
+// Memoized: the simulation tick re-renders the workspace ~7x/second;
+// with stable props this editor (hundreds of selects/inputs) is skipped.
+export const BlockCodeEditor = React.memo(BlockCodeEditorInner);
+
+// --- parameter editors per block type -----------------------------------
+function renderBlockParams(
+  block: CodeBlock,
+  variables: string[],
+  updateParams: (blockId: string, patch: Record<string, any>) => void,
+): React.ReactNode {
     const p = block.params || {};
     const set = (patch: Record<string, any>) => updateParams(block.id, patch);
     const exprOr = (fallback: number): BlockExpr => p.expr || num(fallback);
@@ -664,155 +827,91 @@ export const BlockCodeEditor: React.FC<BlockCodeEditorProps> = ({ userCode, onUp
       default:
         return null;
     }
-  };
+}
 
-  const isContainer = (b: CodeBlock) =>
-    ['control_if', 'control_if_else', 'control_repeat', 'control_while', 'control_forever'].includes(b.type);
+interface BlockRowContext {
+  variables: string[];
+  activeTargetKey: string;
+  updateParams: (blockId: string, patch: Record<string, any>) => void;
+  listAction: (listTarget: Target, index: number, action: 'up' | 'down' | 'delete' | 'duplicate' | 'swapRoot') => void;
+  setTarget: (target: Target) => void;
+}
 
-  const renderList = (list: CodeBlock[], listTarget: Target): React.ReactNode => (
+const isContainer = (b: CodeBlock) =>
+  ['control_if', 'control_if_else', 'control_repeat', 'control_while', 'control_forever'].includes(b.type);
+
+function renderBlockList(list: CodeBlock[], listTarget: Target, ctx: BlockRowContext): React.ReactNode {
+  return (
     <div className="space-y-1.5">
       {list.length === 0 && (
         <div className="text-[11px] text-slate-500 italic px-2 py-1">Empty — pick a block from the palette above.</div>
       )}
       {list.map((block, index) => (
-        <div key={block.id} className={cn('rounded-lg border px-2 py-1.5', CATEGORY_META[categoryOfBlock(block)].block)}>
-          <div className="flex items-start gap-1">
-            <div className="flex-1 min-w-0">
-              <div className="text-[11px] font-bold leading-tight">{BLOCK_LABELS[block.type] || block.type}</div>
-              <div className="flex flex-wrap items-center gap-1 mt-1">{renderParams(block)}</div>
-            </div>
-            <div className="flex shrink-0 gap-0.5 text-slate-300">
-              <button aria-label="Move up" title="Move up" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'up')}><ChevronUp className="w-3.5 h-3.5" /></button>
-              <button aria-label="Move down" title="Move down" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'down')}><ChevronDown className="w-3.5 h-3.5" /></button>
-              {'root' in listTarget && (
-                <button aria-label={listTarget.root === 'setup' ? 'Move to loop' : 'Move to setup'} title={listTarget.root === 'setup' ? 'Move to loop' : 'Move to setup'} className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'swapRoot')}><ArrowLeftRight className="w-3.5 h-3.5" /></button>
-              )}
-              <button aria-label="Duplicate" title="Duplicate" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'duplicate')}><Copy className="w-3.5 h-3.5" /></button>
-              <button aria-label="Delete" title="Delete" className="p-0.5 rounded hover:bg-white/10 hover:text-rose-300" onClick={() => listAction(listTarget, index, 'delete')}><Trash2 className="w-3.5 h-3.5" /></button>
-            </div>
-          </div>
-
-          {isContainer(block) && (
-            <div className="mt-1.5 ml-3 pl-2 border-l-2 border-white/20 space-y-1.5">
-              <TargetHeader
-                label={block.type === 'control_if_else' ? 'then' : 'do'}
-                active={targetKey(target) === targetKey({ blockId: block.id, branch: 'children' })}
-                onSelect={() => setTarget({ blockId: block.id, branch: 'children' })}
-              />
-              {renderList(block.children || [], { blockId: block.id, branch: 'children' })}
-              {block.type === 'control_if_else' && (
-                <>
-                  <TargetHeader
-                    label="else"
-                    active={targetKey(target) === targetKey({ blockId: block.id, branch: 'elseChildren' })}
-                    onSelect={() => setTarget({ blockId: block.id, branch: 'elseChildren' })}
-                  />
-                  {renderList(block.elseChildren || [], { blockId: block.id, branch: 'elseChildren' })}
-                </>
-              )}
-            </div>
-          )}
-        </div>
+        <BlockRow key={block.id} block={block} index={index} listTarget={listTarget} ctx={ctx} />
       ))}
     </div>
   );
+}
 
-  const setupChildren = blocks.find(b => b.type === 'event_setup')?.children || [];
-  const loopChildren = blocks.find(b => b.type === 'event_loop')?.children || [];
-
+// One memoized row per block: editing a block re-renders only that row
+// (and its container ancestors), not the whole program.
+const BlockRow = React.memo(function BlockRow({ block, index, listTarget, ctx }: {
+  block: CodeBlock;
+  index: number;
+  listTarget: Target;
+  ctx: BlockRowContext;
+}) {
+  const { variables, activeTargetKey, updateParams, listAction, setTarget } = ctx;
   return (
-    <div className="flex-1 overflow-y-auto bg-slate-950 p-3 space-y-3">
-      {/* Divergence guard: hand-edited text is never overwritten silently */}
-      {diverged && (
-        <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-2.5 text-[11px] text-amber-200 space-y-2">
-          <div className="flex gap-1.5">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
-            <span>
-              Your text code is different from these blocks, so it has <b>not</b> been changed.
-              Editing any block — or pressing the button below — will replace the text code with the blocks' code.
-            </span>
-          </div>
-          <button
-            onClick={() => commit(blocks)}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold bg-orange-500 hover:bg-orange-400 text-white"
-          >
-            <Play className="w-3 h-3" /> Replace text code with blocks
-          </button>
+    <div className={cn('rounded-lg border px-2 py-1.5', CATEGORY_META[categoryOfBlock(block)].block)}>
+      <div className="flex items-start gap-1">
+        <div className="flex-1 min-w-0">
+          <div className="text-[11px] font-bold leading-tight">{BLOCK_LABELS[block.type] || block.type}</div>
+          <div className="flex flex-wrap items-center gap-1 mt-1">{renderBlockParams(block, variables, updateParams)}</div>
+        </div>
+        <div className="flex shrink-0 gap-0.5 text-slate-300">
+          <button aria-label="Move up" title="Move up" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'up')}><ChevronUp className="w-3.5 h-3.5" /></button>
+          <button aria-label="Move down" title="Move down" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'down')}><ChevronDown className="w-3.5 h-3.5" /></button>
+          {'root' in listTarget && (
+            <button aria-label={listTarget.root === 'setup' ? 'Move to loop' : 'Move to setup'} title={listTarget.root === 'setup' ? 'Move to loop' : 'Move to setup'} className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'swapRoot')}><ArrowLeftRight className="w-3.5 h-3.5" /></button>
+          )}
+          <button aria-label="Duplicate" title="Duplicate" className="p-0.5 rounded hover:bg-white/10" onClick={() => listAction(listTarget, index, 'duplicate')}><Copy className="w-3.5 h-3.5" /></button>
+          <button aria-label="Delete" title="Delete" className="p-0.5 rounded hover:bg-white/10 hover:text-rose-300" onClick={() => listAction(listTarget, index, 'delete')}><Trash2 className="w-3.5 h-3.5" /></button>
+        </div>
+      </div>
+
+      {isContainer(block) && (
+        <div className="mt-1.5 ml-3 pl-2 border-l-2 border-white/20 space-y-1.5">
+          <TargetHeader
+            label={block.type === 'control_if_else' ? 'then' : 'do'}
+            active={activeTargetKey === targetKey({ blockId: block.id, branch: 'children' })}
+            onSelect={() => setTarget({ blockId: block.id, branch: 'children' })}
+          />
+          {renderBlockList(block.children || [], { blockId: block.id, branch: 'children' }, ctx)}
+          {block.type === 'control_if_else' && (
+            <>
+              <TargetHeader
+                label="else"
+                active={activeTargetKey === targetKey({ blockId: block.id, branch: 'elseChildren' })}
+                onSelect={() => setTarget({ blockId: block.id, branch: 'elseChildren' })}
+              />
+              {renderBlockList(block.elseChildren || [], { blockId: block.id, branch: 'elseChildren' }, ctx)}
+            </>
+          )}
         </div>
       )}
-
-      {/* Category tabs */}
-      <div className="flex flex-wrap gap-1">
-        {(Object.keys(CATEGORY_META) as PaletteCategory[]).map(cat => (
-          <button
-            key={cat}
-            onClick={() => setActiveCategory(cat)}
-            className={cn(
-              'px-2.5 py-1 rounded-full text-[11px] font-bold text-white transition-all',
-              CATEGORY_META[cat].chip,
-              activeCategory === cat ? 'ring-2 ring-white/70 scale-105' : 'opacity-55 hover:opacity-90',
-            )}
-          >
-            {CATEGORY_META[cat].label}
-          </button>
-        ))}
-      </div>
-
-      {/* Palette for the active category */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2 space-y-1">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-          Add to: <span className="text-orange-400">
-            {'root' in target ? (target.root === 'setup' ? 'Setup (runs once)' : 'Loop (runs forever)') : 'selected branch'}
-          </span>
-        </div>
-        <div className="flex flex-wrap gap-1">
-          {PALETTE[activeCategory].map(item => (
-            <button
-              key={item.label}
-              onClick={() => addBlock(item)}
-              className={cn(
-                'flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold hover:brightness-125 transition-all',
-                CATEGORY_META[activeCategory].block,
-              )}
-            >
-              <Plus className="w-3 h-3" /> {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Setup / loop assembly area */}
-      <div className="space-y-3">
-        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-2">
-          <TargetHeader
-            label="Setup — runs once"
-            active={targetKey(target) === 'setup'}
-            onSelect={() => setTarget({ root: 'setup' })}
-          />
-          <div className="mt-1.5">{renderList(setupChildren, { root: 'setup' })}</div>
-        </section>
-        <section className="rounded-xl border border-orange-500/30 bg-slate-900/50 p-2">
-          <TargetHeader
-            label="Loop — runs forever"
-            active={targetKey(target) === 'loop'}
-            onSelect={() => setTarget({ root: 'loop' })}
-          />
-          <div className="mt-1.5">{renderList(loopChildren, { root: 'loop' })}</div>
-        </section>
-      </div>
-
-      {/* Generated code preview (same code sent to the runtime) */}
-      <details className="rounded-xl border border-slate-800 bg-slate-900/50">
-        <summary className="px-3 py-2 text-[11px] font-bold text-slate-300 cursor-pointer">
-          Generated Arduino code
-        </summary>
-        <pre className="px-3 pb-3 font-mono text-[10px] leading-4 text-slate-400 overflow-x-auto whitespace-pre">{generatedCode}</pre>
-      </details>
     </div>
   );
-};
+}, (prev, next) =>
+  prev.block === next.block &&
+  prev.index === next.index &&
+  targetKey(prev.listTarget) === targetKey(next.listTarget) &&
+  prev.ctx.variables === next.ctx.variables &&
+  prev.ctx.activeTargetKey === next.ctx.activeTargetKey &&
+  prev.ctx.updateParams === next.ctx.updateParams &&
+  prev.ctx.listAction === next.ctx.listAction);
 
-const TargetHeader: React.FC<{ label: string; active: boolean; onSelect: () => void }> = ({ label, active, onSelect }) => (
+const TargetHeader = React.memo(function TargetHeader({ label, active, onSelect }: { label: string; active: boolean; onSelect: () => void }) { return (
   <button aria-label="New palette blocks will be added here"
     onClick={onSelect}
     title="New palette blocks will be added here"
@@ -823,4 +922,4 @@ const TargetHeader: React.FC<{ label: string; active: boolean; onSelect: () => v
   >
     <Plus className="w-3 h-3" /> {label}
   </button>
-);
+); });

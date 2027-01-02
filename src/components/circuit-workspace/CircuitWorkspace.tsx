@@ -306,6 +306,8 @@ void loop() {
     localStorage.setItem('steam_circuit_right_sidebar_open', String(isRightSidebarOpen));
   }, [isRightSidebarOpen]);
 
+  const handleCollapseLeftSidebar = useCallback(() => setIsLeftSidebarOpen(false), []);
+
   const handleToggleMaximizeCanvas = useCallback(() => {
     if (!isLeftSidebarOpen && !isRightSidebarOpen) {
       setIsLeftSidebarOpen(true);
@@ -374,8 +376,12 @@ void loop() {
     return definitionsMap[selectedComponent.defId] || null;
   }, [selectedComponent, definitionsMap]);
 
-  // Save to localStorage automatically on edits
-  useEffect(() => {
+  // Save to localStorage automatically on edits — debounced, because
+  // writing every key synchronously on each keystroke/drag frame (code
+  // editing, block editing) blocked the main thread and froze the app.
+  // The latest payload is flushed on unmount and before the page closes.
+  const autosavePayloadRef = useRef<(() => void) | null>(null);
+  autosavePayloadRef.current = () => {
     localStorage.setItem('steam_circuit_title', projectTitle);
     localStorage.setItem('steam_circuit_components', JSON.stringify(placedComponents));
     localStorage.setItem('steam_circuit_wires', JSON.stringify(wires));
@@ -383,7 +389,19 @@ void loop() {
     // the full per-board map lives beside it.
     localStorage.setItem('steam_circuit_code', userCode);
     localStorage.setItem('steam_circuit_sketches', JSON.stringify(sketchesForEngine));
+  };
+  useEffect(() => {
+    const timer = setTimeout(() => autosavePayloadRef.current?.(), 600);
+    return () => clearTimeout(timer);
   }, [projectTitle, placedComponents, wires, userCode, sketchesByMcu, legacyCode]);
+  useEffect(() => {
+    const flush = () => autosavePayloadRef.current?.();
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      flush();
+    };
+  }, []);
 
   // Append a log entry to simulation console
   const addLog = useCallback((level: 'info' | 'read' | 'pin' | 'warn' | 'error', message: string) => {
@@ -620,16 +638,20 @@ void loop() {
   }, []);
 
   // First board's sketch (Blocks / Auto-Code / library includes).
+  // Stable identity (reads placedComponents through a ref) so memoized
+  // editors — Blocks especially — are not re-rendered by canvas changes
+  // or by the simulation tick.
+  const placedComponentsRef = useRef(placedComponents);
+  placedComponentsRef.current = placedComponents;
   const handleUpdateCode = useCallback((newCode: string) => {
-    const firstMcu = placedComponents.find(
+    const firstMcu = placedComponentsRef.current.find(
       c => c.defId === 'arduino-uno' || c.defId === 'esp32-devkit');
     if (firstMcu) handleUpdateSketch(firstMcu.id, newCode);
     else {
       setLegacyCode(newCode);
       setSimulationState(prev => prev.isRunning ? prev : { ...prev, isRunning: true });
     }
-    localStorage.setItem('steam_circuit_code', newCode);
-  }, [placedComponents, handleUpdateSketch]);
+  }, [handleUpdateSketch]);
 
   // Simulation execution loop powered by CircuitPhysicsEngine (Nodal Analysis + MCU Emulation)
   useEffect(() => {
@@ -771,7 +793,7 @@ void loop() {
   }, [simulationState.isRunning, simulationState.tick, simulationState.sensorReadings, placedComponents, wires, userCode, sketchesByMcu, legacyCode, addLog]);
 
   // Canvas Handlers
-  const handleAddComponent = (def: ComponentDefinition, customImage?: string) => {
+  const handleAddComponent = useCallback((def: ComponentDefinition, customImage?: string) => {
     const newComponent: PlacedComponent = {
       id: `comp-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       defId: def.id,
@@ -788,7 +810,7 @@ void loop() {
     pushHistory(nextComps, wires);
     setSelectedComponentId(newComponent.id);
     addLog('info', `Added "${def.name}" to circuit canvas.`);
-  };
+  }, [placedComponents, wires, pushHistory, setSelectedComponentId, addLog]);
 
   // Ready-circuit template (e.g. attachInterrupt): replace the canvas with
   // the template's placed + wired components. Catalog defaults are merged
@@ -1451,7 +1473,7 @@ void loop() {
           <div className="w-80 h-full">
             <ComponentLibrarySidebar
               onAddComponent={handleAddComponent}
-              onCollapse={() => setIsLeftSidebarOpen(false)}
+              onCollapse={handleCollapseLeftSidebar}
             />
           </div>
         </div>
