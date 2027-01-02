@@ -160,3 +160,8 @@ another trial (`1.0.5-beta.2`) — users never saw the broken one.
 Dev-only card simulation (no release needed):
 `STEAMIVORA_SIMULATE_UPDATE=1.0.5 npm run electron` shows the update
 card with a fake download so its look and flow can be checked.
+
+**Trial 1.0.5-beta.9** fixes block-based code freezing the app while
+editing: memoized block rows/editor, structural-sharing block updates,
+debounced compile/persist/push and workspace autosave, and the component
+library no longer re-renders on every simulation tick.
